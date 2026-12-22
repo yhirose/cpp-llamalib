@@ -365,12 +365,12 @@ private:
   static std::vector<llama_token> tokenize_text(const llama_vocab *vocab,
                                                   const std::string &text) {
     std::vector<llama_token> tokens(text.size() + 16);
-    auto n = llama_tokenize(vocab, text.c_str(), text.size(), tokens.data(),
-                            tokens.size(), true, true);
+    auto n = llama_tokenize(vocab, text.c_str(), static_cast<int32_t>(text.size()), tokens.data(),
+                            static_cast<int32_t>(tokens.size()), true, true);
     if (n < 0) {
       tokens.resize(static_cast<size_t>(-n));
-      n = llama_tokenize(vocab, text.c_str(), text.size(), tokens.data(),
-                          tokens.size(), true, true);
+      n = llama_tokenize(vocab, text.c_str(), static_cast<int32_t>(text.size()), tokens.data(),
+                          static_cast<int32_t>(tokens.size()), true, true);
       if (n < 0) {
         throw Error("Failed to tokenize text");
       }
@@ -412,7 +412,7 @@ private:
     std::string formatted(static_cast<size_t>(len), '\0');
     auto written = llama_chat_apply_template(
         tmpl, chat_msgs.data(), chat_msgs.size(), true, formatted.data(),
-        formatted.size());
+        static_cast<int32_t>(formatted.size()));
     if (written < 0) { return fallback("The chat template could not be applied"); }
     formatted.resize(static_cast<size_t>(written));
     return formatted;
@@ -493,10 +493,15 @@ private:
     // A batch holds at most n_batch tokens; llama.cpp aborts on a longer one.
     const size_t piece_size = std::max<size_t>(1, llama_n_batch(slot.ctx.get()));
     for (size_t at = prefix_len; at < tokens.size(); at += piece_size) {
-      auto n = std::min(piece_size, tokens.size() - at);
-      if (llama_decode(slot.ctx.get(),
-                       llama_batch_get_one(tokens.data() + at,
-                                           static_cast<int32_t>(n)))) {
+      auto n = static_cast<int32_t>(std::min(piece_size, tokens.size() - at));
+      const auto batch = llama_batch_ext_ptr(llama_batch_ext_init(slot.ctx.get()));
+      const auto pos_0 = llama_memory_seq_pos_max(llama_get_memory(slot.ctx.get()), 0) + 1;
+      for (auto ix = 0; ix < n; ++ix) {
+        const auto pos = pos_0 + ix;
+        llama_batch_ext_set_pos(batch.get(), llama_batch_ext_add_token(batch.get(), 0, tokens[at + ix]), &pos);
+      }
+      llama_batch_ext_set_output_logits(batch.get(), n - 1, true);
+      if (llama_process(slot.ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
         throw DecodeError("llama_decode failed on prompt");
       }
     }
@@ -560,7 +565,7 @@ private:
       if (len < 0) {
         piece.resize(static_cast<size_t>(-len));
         len = llama_token_to_piece(vocab, new_token, piece.data(),
-                                   piece.size(), 0, true);
+                                   static_cast<int32_t>(piece.size()), 0, true);
       }
       if (len <= 0) continue;
       result.completion_tokens++;
@@ -607,8 +612,12 @@ private:
         break;
       }
 
-      if (llama_decode(slot.ctx.get(), llama_batch_get_one(&new_token, 1))) {
-        throw DecodeError("llama_decode failed during generation");
+      const auto batch = llama_batch_ext_ptr(llama_batch_ext_init(slot.ctx.get()));
+      const auto pos_0 = llama_memory_seq_pos_max(llama_get_memory(slot.ctx.get()), 0) + 1;
+      llama_batch_ext_set_pos(batch.get(), llama_batch_ext_add_token(batch.get(), 0, new_token), &pos_0);
+      llama_batch_ext_set_output_logits(batch.get(), 0, true);
+      if (llama_process(slot.ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+         throw DecodeError("llama_decode failed during generation");
       }
     }
 
